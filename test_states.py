@@ -56,6 +56,7 @@ class TestStates(unittest.TestCase):
             PlotFlow.selecting_optimization,
             PlotFlow.selecting_plot_type,
             OptionManagement.waiting_for_variant_name,
+            OptionManagement.confirming_removal,
         ]
         self.assertEqual(len({state.state for state in states}), len(states)) # type: ignore
         for state in states:

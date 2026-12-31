@@ -101,4 +101,6 @@ def format_ranking_table(recommendation, max_rows=5):
         "mean": ranking["mu"].round(2),
         "risk95": ranking["var95"].round(2),
     })
-    return output.to_string(index=False)
+    # Prior-only draws are not estimates from the user's observations.
+    output.loc[output["n"] == 0, ["mean", "risk95"]] = float("nan")
+    return output.to_string(index=False, na_rep="—")

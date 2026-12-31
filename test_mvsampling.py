@@ -1,8 +1,9 @@
-import unittest  # The test framework
-
-import pandas as pd
-from datetime import datetime, timedelta
 import unittest
+from datetime import datetime, timedelta
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
 
 import mvsampling.mvsampling as mv  # The code to test
 
@@ -43,7 +44,7 @@ class Test_TestIncrementDecrement(unittest.TestCase):
     def test_update_shape(self):
         a = mv.HandsTable(['1', '2'], minimize=False)
         b = a.update_shape(10)
-        self.assertEquals(b, 10.5)
+        self.assertEqual(b, 10.5)
 
 
     def test_process_events(self):
@@ -94,51 +95,39 @@ class Test_TestIncrementDecrement(unittest.TestCase):
         self.assertIn("1", rep)
         self.assertIn("mu", rep)
 
-    def test_grade_minimize_true_mu_zero(self):
-        """
-        Test the branch in grade() when minimize is True and the minimum of mu is 0.
-        It should compute 'var95' and reorder output based on increasing Te.
-        """
-        # Create a HandsTable instance with initial mu=0 for all options.
-        ht = mv.HandsTable(['A', 'B'], minimize=True)
-        # Get the graded DataFrame.
-        result = ht.grade()
-        # Check that 'var95' column exists.
-        self.assertIn('var95', result.columns)
-        
-        # Since initial mu values are 0, the branch should use ordering based on Te.
-        # Extract Te column and verify it's in non-decreasing order.
-        Te_values = result['Te'].to_list()
-        self.assertEqual(Te_values, sorted(Te_values))
-    
-    def test_grade_minimize_true_nonzero_mu(self):
-        """
-        Test the branch in grade() when minimize is True and mu has been updated (non-zero).
-        It should compute 'var95' and reorder output based on self.rho * theta_drops + 1/tau.
-        Since the evaluation is based on random sampling, we check for column existence.
-        """
-        ht = mv.HandsTable(['A', 'B'], minimize=True)
-        # Manually set mu values to non-zero to force the else branch.
-        ht.hands['mu'] = [1.0, 1.0]
-        result = ht.grade()
-        # Validate that 'var95' column exists.
-        self.assertIn('var95', result.columns)
-        # We can also check that the number of rows remains the same.
-        self.assertEqual(len(result), len(ht.hands))
-    
-    def test_grade_minimize_false(self):
-        """
-        Test the branch in grade() when minimize is False.
-        It should compute 'var95' accordingly and order the DataFrame.
-        """
-        ht = mv.HandsTable(['A', 'B'], minimize=False)
-        # Set mu to non-zero values to force the else branch.
-        ht.hands['mu'] = [1.0, 2.0]
-        result = ht.grade()
-        # Check that 'var95' exists.
-        self.assertIn('var95', result.columns)
-        # Ensure the output DataFrame has the correct number of rows.
-        self.assertEqual(len(result), len(ht.hands))
+    def test_grade_no_observations(self):
+        for minimize in (True, False):
+            with self.subTest(minimize=minimize):
+                table = mv.HandsTable(['A', 'B'], minimize=minimize)
+                ranking = table.grade()
+                self.assertTrue(np.isfinite(ranking[['theta', 'SD', 'var95']]).all().all())
+                self.assertEqual(ranking['Te'].tolist(), [0, 0])
+                self.assertTrue(table.history.empty)
+
+    def test_grade_six_unobserved_options(self):
+        for minimize in (True, False):
+            with self.subTest(minimize=minimize):
+                table = mv.HandsTable(list('ABCDEFG'), minimize=minimize)
+                table.update_hands('A', -5)
+                ranking = table.grade()
+                self.assertTrue(np.isfinite(ranking[['theta', 'SD', 'var95']]).all().all())
+                self.assertEqual(ranking['Te'].tolist(), [0] * 6 + [1])
+                self.assertEqual(ranking.iloc[-1]['name'], 'A')
+
+    @patch.object(mv.gamma, 'rvs', return_value=np.ones(2))
+    @patch.object(mv.norm, 'rvs', return_value=np.array([0.0, 10.0]))
+    def test_observed_zero_mean_uses_sampled_scores(self, sample_mean, sample_precision):
+        for minimize, expected in [(True, 'A'), (False, 'B')]:
+            with self.subTest(minimize=minimize):
+                table = mv.HandsTable(['A', 'B'], minimize=minimize)
+                table.update_hands('A', 0)
+                table.update_hands('A', 0)
+                table.update_hands('B', 10)
+                ranking = table.grade()
+                self.assertEqual(ranking.iloc[0]['name'], expected)
+                np.testing.assert_allclose(sample_mean.call_args.args[1], [0.5, 1.0])
+                offset = 1.96 if minimize else -1.96
+                np.testing.assert_allclose(ranking.var95, ranking.theta + offset, atol=1e-4)
 
 
 if __name__ == '__main__':

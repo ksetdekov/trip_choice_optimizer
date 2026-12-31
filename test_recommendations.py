@@ -2,6 +2,7 @@ import unittest
 
 from database_driver import DatabaseDriver
 from services.recommendations import (
+    format_ranking_table,
     get_active_or_only_optimization_id,
     get_recommendation,
 )
@@ -24,6 +25,20 @@ class TestRecommendations(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
+
+    def test_ranking_only_displays_estimates_for_recently_observed_options(self):
+        self.db.add_sample_by_ids(
+            self.optimization_id, self.variant_a, 8, change_datetime="2024-01-01 08:00:00"
+        )
+        self.db.add_sample_by_ids(
+            self.optimization_id, self.variant_b, 0, change_datetime="2025-01-01 08:00:00"
+        )
+        recommendation = get_recommendation(self.db, self.user_id, self.optimization_id)
+        self.assertEqual(recommendation.best_variant_id, self.variant_a)
+        _, unseen, observed = format_ranking_table(recommendation).splitlines()
+        self.assertEqual(unseen.split(), ["A", "0", "—", "—"])
+        self.assertEqual(observed.split()[:3], ["B", "1", "0.0"])
+        self.assertNotIn("—", observed)
 
     def test_recency_window_is_relative_to_latest_sample(self):
         self.db.add_sample_by_ids(

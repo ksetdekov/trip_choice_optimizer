@@ -1,5 +1,6 @@
 import tempfile
 from collections import defaultdict
+from pathlib import Path
 
 import matplotlib
 
@@ -19,6 +20,26 @@ def _new_png_path(prefix):
     )
     output.close()
     return output.name
+
+
+def remove_plot_files(paths):
+    for path in paths:
+        Path(path).unlink(missing_ok=True)
+
+
+def _save_plot(fig, prefix):
+    path = None
+    try:
+        fig.tight_layout()
+        path = _new_png_path(prefix)
+        fig.savefig(path, dpi=150)
+        return path
+    except Exception:
+        if path:
+            remove_plot_files([path])
+        raise
+    finally:
+        plt.close(fig)
 
 
 def _samples_to_dataframe(samples):
@@ -57,12 +78,7 @@ def render_probability_plot(db, user_id, optimization_id, iterations=1000):
     ax.set_ylabel("First-place probability")
     ax.set_title(f"{recommendation.optimization['optimization_name']}: recommendation probability")
     ax.tick_params(axis="x", labelrotation=25)
-    fig.tight_layout()
-
-    path = _new_png_path("bandit_probability_")
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-    return path
+    return _save_plot(fig, "bandit_probability_")
 
 
 def render_distribution_plot(db, user_id, optimization_id):
@@ -93,11 +109,7 @@ def render_distribution_plot(db, user_id, optimization_id):
         ax.set_ylabel(ylabel)
         ax.set_title(f"{recommendation.optimization['optimization_name']}: logged values")
 
-    fig.tight_layout()
-    path = _new_png_path("bandit_distribution_")
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-    return path
+    return _save_plot(fig, "bandit_distribution_")
 
 
 def render_timeline_plot(db, user_id, optimization_id):
@@ -121,16 +133,15 @@ def render_timeline_plot(db, user_id, optimization_id):
         ax.legend()
         fig.autofmt_xdate()
 
-    fig.tight_layout()
-    path = _new_png_path("bandit_timeline_")
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-    return path
+    return _save_plot(fig, "bandit_timeline_")
 
 
 def render_all_plots(db, user_id, optimization_id):
-    return [
-        render_probability_plot(db, user_id, optimization_id),
-        render_distribution_plot(db, user_id, optimization_id),
-        render_timeline_plot(db, user_id, optimization_id),
-    ]
+    paths = []
+    try:
+        for render in (render_probability_plot, render_distribution_plot, render_timeline_plot):
+            paths.append(render(db, user_id, optimization_id))
+    except Exception:
+        remove_plot_files(paths)
+        raise
+    return paths

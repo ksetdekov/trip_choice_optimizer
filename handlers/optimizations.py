@@ -1,5 +1,5 @@
 import html
-import os
+import secrets
 
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -8,6 +8,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import bot, dp, optimizations_db
 from services.plots import (
+    remove_plot_files,
     render_all_plots,
     render_distribution_plot,
     render_probability_plot,
@@ -124,17 +125,19 @@ def _plot_type_keyboard(optimization_id):
     return keyboard.as_markup()
 
 
-async def _ask_for_setup_name(message: Message, state: FSMContext):
+async def _ask_for_setup_name(event, state: FSMContext):
     await state.clear()
-    await message.answer("What decision do you want to optimize?")
     await state.set_state(SetupOptimization.waiting_for_name)
+    await _send_or_edit(event, "What decision do you want to optimize?")
 
 
-async def _send_or_edit(callback_query: CallbackQuery, text, reply_markup=None):
-    if callback_query.message:
-        await callback_query.message.edit_text(text, reply_markup=reply_markup)
+async def _send_or_edit(event, text, reply_markup=None):
+    if isinstance(event, Message):
+        await event.answer(text, reply_markup=reply_markup)
+    elif event.message:
+        await event.message.edit_text(text, reply_markup=reply_markup)
     else:
-        await bot.send_message(callback_query.from_user.id, text, reply_markup=reply_markup)
+        await bot.send_message(event.from_user.id, text, reply_markup=reply_markup)
 
 
 async def _send_recommendation(chat, user_id, optimization_id, edit_callback=None):
@@ -187,54 +190,91 @@ async def _ask_optimization_for_recommendation(message: Message, state: FSMConte
     await state.set_state(RecommendationFlow.selecting_optimization)
 
 
-async def _ask_optimization_for_log(message: Message, state: FSMContext):
-    optimizations = optimizations_db.get_optimizations(message.from_user.id)
-    if not optimizations:
-        await _ask_for_setup_name(message, state)
+def _callback_ids(data, count):
+    try:
+        ids = tuple(int(part) for part in data.split(":")[1:])
+    except ValueError:
+        return None
+    if len(ids) != count or not all(0 < value < 2**63 for value in ids):
+        return None
+    return ids
+
+
+async def _select_decision(callback_query: CallbackQuery):
+    ids = _callback_ids(callback_query.data, 1)
+    if not ids or not optimizations_db.set_active_optimization(callback_query.from_user.id, ids[0]):
+        await callback_query.answer("That decision is unavailable.", show_alert=True)
+        return None
+    return ids[0]
+
+
+def _active_decision(user_id, optimization_id):
+    if optimization_id != optimizations_db.get_active_optimization_id(user_id):
+        return None
+    return optimizations_db.get_optimization_config(optimization_id, user_id=user_id)
+
+
+def _active_option(user_id, optimization_id, variant_id):
+    optimization = _active_decision(user_id, optimization_id)
+    if optimization is None:
+        return None
+    variant = optimizations_db.get_variant(variant_id, optimization_id=optimization_id)
+    if variant is None:
+        return None
+    return optimization, variant
+
+
+async def _start_log(event, state: FSMContext):
+    user_id = event.from_user.id
+    optimization_id = get_active_or_only_optimization_id(optimizations_db, user_id)
+    if optimization_id is None:
+        optimizations = optimizations_db.get_optimizations(user_id)
+        if not optimizations:
+            await _ask_for_setup_name(event, state)
+            return
+        await state.clear()
+        await state.set_state(LogObservation.selecting_optimization)
+        await _send_or_edit(
+            event,
+            "Which decision does this result belong to?",
+            reply_markup=_optimization_keyboard("log_opt", optimizations),
+        )
         return
 
-    await message.answer(
-        "Which decision does this result belong to?",
-        reply_markup=_optimization_keyboard("log_opt", optimizations),
-    )
-    await state.set_state(LogObservation.selecting_optimization)
+    pending = optimizations_db.get_pending_recommendation(user_id)
+    if pending and pending["optimization_id"] == optimization_id:
+        selection = _active_option(user_id, optimization_id, pending["variant_id"])
+        if selection:
+            await _ask_log_value(event, state, *selection)
+            return
+    await _ask_variant_for_log(event, state, optimization_id)
 
 
-async def _ask_variant_for_log(chat, optimization_id, state: FSMContext, user_id, edit_callback=None):
+async def _ask_variant_for_log(event, state: FSMContext, optimization_id):
+    optimization = _active_decision(event.from_user.id, optimization_id)
+    if optimization is None:
+        await _send_or_edit(event, "This decision is no longer active. Send /log to start again.")
+        return
     variants = optimizations_db.get_variants_by_optimization_id(optimization_id)
     if not variants:
-        text = "This decision has no options yet. Add options during /setup first."
-        if edit_callback is not None:
-            await _send_or_edit(edit_callback, text)
-        else:
-            await chat.answer(text)
+        await state.clear()
+        await _send_or_edit(event, "This decision has no options yet. Send /add_option first.")
         return
 
-    optimization = optimizations_db.get_optimization_config(optimization_id, user_id=user_id)
-    await state.update_data(log_optimization_id=optimization_id)
+    await state.set_data({"log_optimization_id": optimization_id})
     await state.set_state(LogObservation.selecting_variant)
-    text = f"Which option did you choose for '{optimization['optimization_name']}'?"
-    reply_markup = _variant_keyboard("log_variant", variants, optimization_id)
-    if edit_callback is not None:
-        await _send_or_edit(edit_callback, text, reply_markup=reply_markup)
-    else:
-        await chat.answer(text, reply_markup=reply_markup)
-
-
-async def _ask_log_value(
-    chat,
-    state,
-    user_id,
-    optimization_id,
-    variant_id,
-    edit_callback=None,
-):
-    optimization = optimizations_db.get_optimization_config(optimization_id, user_id=user_id)
-    variant = optimizations_db.get_variant(variant_id, optimization_id=optimization_id)
-    await state.update_data(
-        log_optimization_id=optimization_id,
-        log_variant_id=variant_id,
+    await _send_or_edit(
+        event,
+        f"Which option did you choose for '{html.escape(optimization['optimization_name'])}'?",
+        reply_markup=_variant_keyboard("log_variant", variants, optimization_id),
     )
+
+
+async def _ask_log_value(event, state: FSMContext, optimization, variant):
+    await state.set_data({
+        "log_optimization_id": optimization["id"],
+        "log_variant_id": variant["id"],
+    })
     await state.set_state(LogObservation.waiting_for_value)
 
     if optimization["metric_type"] == "time":
@@ -243,13 +283,10 @@ async def _ask_log_value(
         value_hint = "Send the result as a number."
 
     text = (
-        f"Enter the observed value for '{variant['variant_name']}' "
-        f"in '{optimization['optimization_name']}'.\n{value_hint}"
+        f"Enter the observed value for '{html.escape(variant['variant_name'])}' "
+        f"in '{html.escape(optimization['optimization_name'])}'.\n{value_hint}"
     )
-    if edit_callback is not None:
-        await _send_or_edit(edit_callback, text)
-    else:
-        await chat.answer(text)
+    await _send_or_edit(event, text)
 
 
 def _format_options(optimization, variants):
@@ -336,7 +373,10 @@ async def process_setup_name(message: Message, state: FSMContext):
     await state.set_state(SetupOptimization.waiting_for_metric_type)
 
 
-@dp.callback_query(lambda callback: callback.data and callback.data.startswith("setup_metric:"))
+@dp.callback_query(
+    SetupOptimization.waiting_for_metric_type,
+    lambda callback: callback.data in {"setup_metric:time", "setup_metric:number"},
+)
 async def process_setup_metric(callback_query: CallbackQuery, state: FSMContext):
     metric_type = callback_query.data.split(":", 1)[1]
     await state.update_data(metric_type=metric_type)
@@ -349,7 +389,10 @@ async def process_setup_metric(callback_query: CallbackQuery, state: FSMContext)
     await callback_query.answer()
 
 
-@dp.callback_query(lambda callback: callback.data and callback.data.startswith("setup_objective:"))
+@dp.callback_query(
+    SetupOptimization.waiting_for_objective,
+    lambda callback: callback.data in {"setup_objective:minimize", "setup_objective:maximize"},
+)
 async def process_setup_objective(callback_query: CallbackQuery, state: FSMContext):
     objective = callback_query.data.split(":", 1)[1]
     await state.update_data(objective=objective)
@@ -362,7 +405,12 @@ async def process_setup_objective(callback_query: CallbackQuery, state: FSMConte
     await callback_query.answer()
 
 
-@dp.callback_query(lambda callback: callback.data and callback.data.startswith("setup_recency:"))
+@dp.callback_query(
+    SetupOptimization.waiting_for_recency,
+    lambda callback: callback.data in {
+        "setup_recency:360", "setup_recency:180", "setup_recency:90", "setup_recency:custom",
+    },
+)
 async def process_setup_recency_callback(callback_query: CallbackQuery, state: FSMContext):
     recency = callback_query.data.split(":", 1)[1]
     if recency == "custom":
@@ -398,7 +446,10 @@ async def process_setup_recency_text(message: Message, state: FSMContext):
     await state.set_state(SetupOptimization.waiting_for_rho)
 
 
-@dp.callback_query(lambda callback: callback.data and callback.data.startswith("setup_rho:"))
+@dp.callback_query(
+    SetupOptimization.waiting_for_rho,
+    lambda callback: callback.data in {"setup_rho:default", "setup_rho:custom"},
+)
 async def process_setup_rho_callback(callback_query: CallbackQuery, state: FSMContext):
     rho = callback_query.data.split(":", 1)[1]
     if rho == "custom":
@@ -410,6 +461,11 @@ async def process_setup_rho_callback(callback_query: CallbackQuery, state: FSMCo
     await state.update_data(rho=1.0, waiting_for_custom_rho=False)
     await _finish_setup(callback_query, state)
     await callback_query.answer()
+
+
+@dp.callback_query(lambda callback: callback.data and callback.data.startswith("setup_"))
+async def expired_setup_button(callback_query: CallbackQuery):
+    await callback_query.answer("This setup button has expired. Use the latest prompt or send /setup.")
 
 
 @dp.message(SetupOptimization.waiting_for_rho)
@@ -471,7 +527,7 @@ async def process_setup_variant(message: Message, state: FSMContext):
     optimizations_db.add_variant_by_id(optimization_id, variant_name)
     variant_count = data.get("variant_count", 0) + 1
     await state.update_data(variant_count=variant_count)
-    await message.answer(f"Added {variant_name}. Send another option or /done.")
+    await message.answer(f"Added {html.escape(variant_name)}. Send another option or /done.")
 
 
 @dp.message(Command("recommend"))
@@ -508,8 +564,9 @@ async def process_recommend_active(callback_query: CallbackQuery, state: FSMCont
 
 @dp.callback_query(lambda callback: callback.data and callback.data.startswith("recommend_opt:"))
 async def process_recommend_optimization(callback_query: CallbackQuery, state: FSMContext):
-    optimization_id = int(callback_query.data.split(":", 1)[1])
-    optimizations_db.set_active_optimization(callback_query.from_user.id, optimization_id)
+    optimization_id = await _select_decision(callback_query)
+    if optimization_id is None:
+        return
     await _send_recommendation(
         callback_query.message,
         callback_query.from_user.id,
@@ -522,123 +579,61 @@ async def process_recommend_optimization(callback_query: CallbackQuery, state: F
 
 @dp.message(Command("log"))
 async def log_command(message: Message, state: FSMContext):
-    pending = optimizations_db.get_pending_recommendation(message.from_user.id)
-    if pending is not None:
-        await _ask_log_value(
-            message,
-            state,
-            message.from_user.id,
-            pending["optimization_id"],
-            pending["variant_id"],
-        )
-        return
-
-    optimization_id = get_active_or_only_optimization_id(
-        optimizations_db,
-        message.from_user.id,
-    )
-    if optimization_id is None:
-        await _ask_optimization_for_log(message, state)
-        return
-
-    await _ask_variant_for_log(message, optimization_id, state, message.from_user.id)
+    await _start_log(message, state)
 
 
 @dp.callback_query(lambda callback: callback.data == "log_active")
 async def process_log_active(callback_query: CallbackQuery, state: FSMContext):
-    pending = optimizations_db.get_pending_recommendation(callback_query.from_user.id)
-    if pending is not None:
-        await _ask_log_value(
-            callback_query.message,
-            state,
-            callback_query.from_user.id,
-            pending["optimization_id"],
-            pending["variant_id"],
-            edit_callback=callback_query,
-        )
-    else:
-        optimization_id = get_active_or_only_optimization_id(
-            optimizations_db,
-            callback_query.from_user.id,
-        )
-        if optimization_id is None:
-            await _send_or_edit(callback_query, "I need a decision first. Send /setup.")
-        else:
-            await _ask_variant_for_log(
-                callback_query.message,
-                optimization_id,
-                state,
-                callback_query.from_user.id,
-                edit_callback=callback_query,
-            )
-    await callback_query.answer()
-
-
-@dp.callback_query(lambda callback: callback.data and callback.data.startswith("log_result:"))
-async def process_log_recommended_result(callback_query: CallbackQuery, state: FSMContext):
-    _, optimization_id, variant_id = callback_query.data.split(":", 2)
-    await _ask_log_value(
-        callback_query.message,
-        state,
-        callback_query.from_user.id,
-        int(optimization_id),
-        int(variant_id),
-        edit_callback=callback_query,
-    )
+    await _start_log(callback_query, state)
     await callback_query.answer()
 
 
 @dp.callback_query(lambda callback: callback.data and callback.data.startswith("log_other:"))
 async def process_log_other(callback_query: CallbackQuery, state: FSMContext):
-    optimization_id = int(callback_query.data.split(":", 1)[1])
-    await _ask_variant_for_log(
-        callback_query.message,
-        optimization_id,
-        state,
-        callback_query.from_user.id,
-        edit_callback=callback_query,
-    )
+    ids = _callback_ids(callback_query.data, 1)
+    if not ids or ids[0] != optimizations_db.get_active_optimization_id(callback_query.from_user.id):
+        await callback_query.answer("That decision is unavailable. Send /log to start again.")
+        return
+    await _ask_variant_for_log(callback_query, state, ids[0])
     await callback_query.answer()
 
 
 @dp.callback_query(lambda callback: callback.data and callback.data.startswith("log_opt:"))
 async def process_log_optimization(callback_query: CallbackQuery, state: FSMContext):
-    optimization_id = int(callback_query.data.split(":", 1)[1])
-    optimizations_db.set_active_optimization(callback_query.from_user.id, optimization_id)
-    await _ask_variant_for_log(
-        callback_query.message,
-        optimization_id,
-        state,
-        callback_query.from_user.id,
-        edit_callback=callback_query,
-    )
+    if await state.get_state() != LogObservation.selecting_optimization.state:
+        await callback_query.answer("This selection has expired. Send /log to start again.")
+        return
+    optimization_id = await _select_decision(callback_query)
+    if optimization_id is None:
+        return
+    await _ask_variant_for_log(callback_query, state, optimization_id)
     await callback_query.answer()
 
 
+@dp.callback_query(lambda callback: callback.data and callback.data.startswith("log_result:"))
 @dp.callback_query(lambda callback: callback.data and callback.data.startswith("log_variant:"))
 async def process_log_variant(callback_query: CallbackQuery, state: FSMContext):
-    _, optimization_id, variant_id = callback_query.data.split(":", 2)
-    await _ask_log_value(
-        callback_query.message,
-        state,
-        callback_query.from_user.id,
-        int(optimization_id),
-        int(variant_id),
-        edit_callback=callback_query,
-    )
+    ids = _callback_ids(callback_query.data, 2)
+    selection = ids and _active_option(callback_query.from_user.id, *ids)
+    if not selection:
+        await callback_query.answer("That option is unavailable. Send /log to start again.", show_alert=True)
+        return
+    await _ask_log_value(callback_query, state, *selection)
     await callback_query.answer()
 
 
 @dp.message(LogObservation.waiting_for_value)
 async def process_log_value(message: Message, state: FSMContext):
     data = await state.get_data()
-    optimization_id = data["log_optimization_id"]
-    variant_id = data["log_variant_id"]
-    optimization = optimizations_db.get_optimization_config(
-        optimization_id,
-        user_id=message.from_user.id,
-    )
-    variant = optimizations_db.get_variant(variant_id, optimization_id=optimization_id)
+    optimization_id = data.get("log_optimization_id")
+    variant_id = data.get("log_variant_id")
+    selection = _active_option(message.from_user.id, optimization_id, variant_id)
+    expired = "The decision or option changed. Nothing was saved. Send /log to start again."
+    if not selection:
+        await state.clear()
+        await message.answer(expired)
+        return
+    optimization, variant = selection
 
     try:
         parsed_value = parse_observation_value(message.text, optimization["metric_type"])
@@ -646,13 +641,17 @@ async def process_log_value(message: Message, state: FSMContext):
         await message.answer(str(exc))
         return
 
-    optimizations_db.add_sample_by_ids(optimization_id, variant_id, parsed_value)
-    optimizations_db.clear_pending_recommendation(message.from_user.id)
+    saved = optimizations_db.add_sample_for_active_optimization(
+        message.from_user.id, optimization_id, variant_id, parsed_value
+    )
     await state.clear()
+    if not saved:
+        await message.answer(expired)
+        return
 
     formatted_value = format_observation_value(parsed_value, optimization["metric_type"])
     await message.answer(
-        f"Saved: {variant['variant_name']} = {formatted_value}."
+        f"Saved: {html.escape(variant['variant_name'])} = {formatted_value}."
     )
     await _send_recommendation(message, message.from_user.id, optimization_id)
 
@@ -696,8 +695,9 @@ async def process_plots_for(callback_query: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(lambda callback: callback.data and callback.data.startswith("plot_opt:"))
 async def process_plot_optimization(callback_query: CallbackQuery, state: FSMContext):
-    optimization_id = int(callback_query.data.split(":", 1)[1])
-    optimizations_db.set_active_optimization(callback_query.from_user.id, optimization_id)
+    optimization_id = await _select_decision(callback_query)
+    if optimization_id is None:
+        return
     await _send_or_edit(
         callback_query,
         "Which plot do you want?",
@@ -711,6 +711,7 @@ async def process_plot_optimization(callback_query: CallbackQuery, state: FSMCon
 async def process_plot_type(callback_query: CallbackQuery, state: FSMContext):
     _, optimization_id, plot_type = callback_query.data.split(":", 2)
     optimization_id = int(optimization_id)
+    await state.clear()
     await callback_query.answer("Rendering plot...")
 
     try:
@@ -724,7 +725,6 @@ async def process_plot_type(callback_query: CallbackQuery, state: FSMContext):
             paths = render_all_plots(optimizations_db, callback_query.from_user.id, optimization_id)
     except ValueError as exc:
         await _send_or_edit(callback_query, str(exc))
-        await state.clear()
         return
 
     try:
@@ -734,11 +734,7 @@ async def process_plot_type(callback_query: CallbackQuery, state: FSMContext):
             else:
                 await bot.send_photo(callback_query.from_user.id, FSInputFile(path))
     finally:
-        for path in paths:
-            if os.path.exists(path):
-                os.remove(path)
-
-    await state.clear()
+        remove_plot_files(paths)
 
 
 @dp.message(Command("options"))
@@ -775,7 +771,7 @@ async def add_option_command(message: Message, state: FSMContext):
     )
     await state.update_data(option_optimization_id=optimization_id)
     await state.set_state(OptionManagement.waiting_for_variant_name)
-    await message.answer(f"Send the new option name for '{optimization['optimization_name']}'.")
+    await message.answer(f"Send the new option name for '{html.escape(optimization['optimization_name'])}'.")
 
 
 @dp.message(OptionManagement.waiting_for_variant_name)
@@ -794,11 +790,12 @@ async def process_added_option(message: Message, state: FSMContext):
 
     optimizations_db.add_variant_by_id(optimization_id, variant_name)
     await state.clear()
-    await message.answer(f"Added option: {variant_name}.")
+    await message.answer(f"Added option: {html.escape(variant_name)}.")
 
 
 @dp.message(Command("remove_option"))
-async def remove_option_command(message: Message):
+async def remove_option_command(message: Message, state: FSMContext):
+    await state.clear()
     optimization_id = get_active_or_only_optimization_id(
         optimizations_db,
         message.from_user.id,
@@ -819,18 +816,62 @@ async def remove_option_command(message: Message):
 
 
 @dp.callback_query(lambda callback: callback.data and callback.data.startswith("remove_variant:"))
-async def process_remove_option(callback_query: CallbackQuery):
-    _, optimization_id, variant_id = callback_query.data.split(":", 2)
-    optimization_id = int(optimization_id)
-    variant_id = int(variant_id)
-    variant = optimizations_db.get_variant(variant_id, optimization_id=optimization_id)
-    if variant is None:
-        await _send_or_edit(callback_query, "That option no longer exists.")
-        await callback_query.answer()
+async def process_remove_option(callback_query: CallbackQuery, state: FSMContext):
+    ids = _callback_ids(callback_query.data, 2)
+    selection = ids and _active_option(callback_query.from_user.id, *ids)
+    if not selection:
+        await callback_query.answer("That option is unavailable for the active decision.", show_alert=True)
         return
 
-    optimizations_db.remove_variant_by_id(optimization_id, variant_id)
-    await _send_or_edit(callback_query, f"Removed option: {variant['variant_name']}.")
+    optimization, variant = selection
+    # Bind the buttons to this user's latest prompt, including repeat requests for the same option.
+    token = secrets.token_urlsafe(12)
+    await state.set_data({
+        "removal_token": token,
+        "remove_optimization_id": optimization["id"],
+        "remove_variant_id": variant["id"],
+    })
+    await state.set_state(OptionManagement.confirming_removal)
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="Cancel", callback_data=f"remove_action:cancel:{token}")
+    keyboard.button(text="Delete option and history", callback_data=f"remove_action:confirm:{token}")
+    keyboard.adjust(1)
+    await _send_or_edit(
+        callback_query,
+        f"Remove <b>{html.escape(variant['variant_name'])}</b> from "
+        f"<b>{html.escape(optimization['optimization_name'])}</b>?\n"
+        "This will permanently delete the option and all its recorded observations.",
+        reply_markup=keyboard.as_markup(),
+    )
+    await callback_query.answer()
+
+
+@dp.callback_query(lambda callback: callback.data and callback.data.startswith("remove_action:"))
+async def process_remove_action(callback_query: CallbackQuery, state: FSMContext):
+    action, _, token = callback_query.data.removeprefix("remove_action:").partition(":")
+    data = await state.get_data()
+    if (
+        action not in {"confirm", "cancel"}
+        or await state.get_state() != OptionManagement.confirming_removal.state
+        or token != data.get("removal_token")
+    ):
+        await callback_query.answer("This confirmation has expired. Send /remove_option to try again.")
+        return
+
+    await state.clear()
+    if action == "cancel":
+        text = "Cancelled. Nothing was removed."
+    else:
+        user_id = callback_query.from_user.id
+        optimization_id = data["remove_optimization_id"]
+        variant_id = data["remove_variant_id"]
+        selection = _active_option(user_id, optimization_id, variant_id)
+        if selection and optimizations_db.remove_variant_by_id(optimization_id, variant_id, user_id):
+            _, variant = selection
+            text = f"Removed option: {html.escape(variant['variant_name'])}."
+        else:
+            text = "The decision or option changed. Nothing was removed."
+    await _send_or_edit(callback_query, text)
     await callback_query.answer()
 
 
@@ -862,12 +903,12 @@ async def settings_command(message: Message):
 
 @dp.callback_query(lambda callback: callback.data and callback.data.startswith("settings_for:"))
 async def process_settings_for(callback_query: CallbackQuery):
-    optimization_id = int(callback_query.data.split(":", 1)[1])
-    optimization = optimizations_db.get_optimization_config(
-        optimization_id,
-        user_id=callback_query.from_user.id,
-    )
-    variants = optimizations_db.get_variants_by_optimization_id(optimization_id)
+    ids = _callback_ids(callback_query.data, 1)
+    optimization = ids and optimizations_db.get_optimization_config(ids[0], user_id=callback_query.from_user.id)
+    if not optimization:
+        await callback_query.answer("That decision is unavailable.", show_alert=True)
+        return
+    variants = optimizations_db.get_variants_by_optimization_id(optimization["id"])
     option_names = ", ".join(variant_name for _, variant_name, _ in variants) or "none"
     await _send_or_edit(
         callback_query,

@@ -77,30 +77,24 @@ class HandsTable:
     def grade(self):
         hands_output = self.hands.copy()
         tau = gamma.rvs(a=hands_output.alpha, scale=1/hands_output.beta)
-        theta_drops = norm.rvs(hands_output.mu, 1/hands_output.Te)
+        # Use a unit scale for the prior draw without counting it as a sample.
+        theta_drops = norm.rvs(hands_output.mu, 1 / hands_output.Te.clip(lower=1))
         hands_output['tau'] = tau
         hands_output['theta'] = theta_drops
         hands_output['SD'] = np.sqrt(1/tau)
 
-        if self.minimize == True:
-            hands_output['var95'] = theta_drops + \
-                norm.ppf(1-0.05/2) * hands_output.SD
-            if hands_output.mu.min() == 0:
+        quantile = 0.975 if self.minimize else 0.025
+        hands_output['var95'] = theta_drops + norm.ppf(quantile) * hands_output.SD
 
-                output_df = hands_output.reindex(np.argsort(hands_output.Te))
-            else:
-                output_df = hands_output.reindex(
-                    np.argsort(self.rho * theta_drops + 1/tau))
+        # Explore each option once, even when observed means are zero or negative.
+        if hands_output.Te.eq(0).any():
+            return hands_output.sort_values('Te', kind='stable')
+
+        if self.minimize:
+            order = np.argsort(self.rho * theta_drops + 1/tau)
         else:
-            hands_output['var95'] = theta_drops + \
-                norm.ppf(0.05/2) * hands_output.SD
-            if hands_output.mu.min() == 0:
-                output_df = hands_output.reindex(np.argsort(hands_output.Te))
-            else:
-                output_df = hands_output.reindex(
-                    np.argsort(self.rho * theta_drops - 1/tau)[::-1])
-
-        return output_df
+            order = np.argsort(self.rho * theta_drops - 1/tau)[::-1]
+        return hands_output.reindex(order)
 
     def process_events(self, events, days=91):
         """Filter events and update hands. If no events are provided or none pass the filter, simply grade the current state."""

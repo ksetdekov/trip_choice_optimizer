@@ -38,3 +38,4 @@ class PlotFlow(StatesGroup):
 
 class OptionManagement(StatesGroup):
     waiting_for_variant_name = State()
+    confirming_removal = State()

@@ -375,15 +375,22 @@ class DatabaseDriver:
         )
         self.conn.commit()
 
-    def remove_variant_by_id(self, optimization_id, variant_id):
-        self.cursor.execute(
-            '''
-            DELETE FROM optimization_variant
-            WHERE optimization_id = ? AND id = ?
-            ''',
-            (optimization_id, variant_id)
-        )
-        self.conn.commit()
+    def remove_variant_by_id(self, optimization_id, variant_id, user_id):
+        with self.conn:
+            self.cursor.execute(
+                '''
+                DELETE FROM optimization_variant
+                WHERE optimization_id = ? AND id = ?
+                  AND optimization_id = (
+                      SELECT u.id
+                      FROM user_optimization AS u
+                      JOIN user_settings AS s ON s.telegram_user_id = u.telegram_user_id
+                      WHERE u.telegram_user_id = ? AND s.active_optimization_id = u.id
+                  )
+                ''',
+                (optimization_id, variant_id, user_id)
+            )
+            return self.cursor.rowcount == 1
 
     def add_option(self, optimization_name, variant_name, option_value, user_id, change_datetime=None):
         optimization_id = self.retrieve_optimization_id(optimization_name, user_id)
@@ -433,6 +440,32 @@ class DatabaseDriver:
         self.conn.commit()
         return self.cursor.lastrowid
 
+    def add_sample_for_active_optimization(self, user_id, optimization_id, variant_id, option_value):
+        """Save a result only if the selected option is still valid at write time."""
+        with self.conn:
+            self.cursor.execute(
+                '''
+                INSERT INTO optimization_samples (optimization_id, variant_id, option_value)
+                SELECT u.id, v.id, ?
+                FROM user_optimization AS u
+                JOIN user_settings AS s ON s.telegram_user_id = u.telegram_user_id
+                JOIN optimization_variant AS v ON v.optimization_id = u.id
+                WHERE u.telegram_user_id = ? AND s.active_optimization_id = u.id
+                  AND u.id = ? AND v.id = ?
+                ''',
+                (option_value, user_id, optimization_id, variant_id)
+            )
+            if self.cursor.rowcount != 1:
+                return False
+            self.cursor.execute(
+                '''
+                DELETE FROM pending_recommendation
+                WHERE telegram_user_id = ? AND optimization_id = ?
+                ''',
+                (user_id, optimization_id)
+            )
+            return True
+
     def get_all_samples_for_optimization(self, user_id, optimization_name):
         optimization_id = self.retrieve_optimization_id(optimization_name, user_id)
         self.cursor.execute(
@@ -475,17 +508,27 @@ class DatabaseDriver:
         return self.cursor.fetchall()
 
     def set_active_optimization(self, telegram_user_id, optimization_id):
-        self._ensure_user(telegram_user_id)
-        self.cursor.execute(
-            '''
-            INSERT INTO user_settings (telegram_user_id, active_optimization_id)
-            VALUES (?, ?)
-            ON CONFLICT(telegram_user_id)
-            DO UPDATE SET active_optimization_id = excluded.active_optimization_id
-            ''',
-            (telegram_user_id, optimization_id)
-        )
-        self.conn.commit()
+        with self.conn:
+            self.cursor.execute(
+                '''
+                INSERT INTO user_settings (telegram_user_id, active_optimization_id)
+                SELECT telegram_user_id, id FROM user_optimization
+                WHERE telegram_user_id = ? AND id = ?
+                ON CONFLICT(telegram_user_id)
+                DO UPDATE SET active_optimization_id = excluded.active_optimization_id
+                ''',
+                (telegram_user_id, optimization_id)
+            )
+            if self.cursor.rowcount != 1:
+                return False
+            self.cursor.execute(
+                '''
+                DELETE FROM pending_recommendation
+                WHERE telegram_user_id = ? AND optimization_id <> ?
+                ''',
+                (telegram_user_id, optimization_id)
+            )
+            return True
 
     def get_active_optimization_id(self, telegram_user_id):
         self.cursor.execute(
@@ -502,21 +545,24 @@ class DatabaseDriver:
         return row[0]
 
     def set_pending_recommendation(self, telegram_user_id, optimization_id, variant_id):
-        self._ensure_user(telegram_user_id)
         self.cursor.execute(
             '''
             INSERT INTO pending_recommendation (
                 telegram_user_id,
                 optimization_id,
-                variant_id,
-                recommended_at
+                variant_id
             )
-            VALUES (?, ?, ?, datetime('now'))
+            SELECT u.telegram_user_id, u.id, v.id
+            FROM user_optimization AS u
+            JOIN optimization_variant AS v ON v.optimization_id = u.id
+            LEFT JOIN user_settings AS s ON s.telegram_user_id = u.telegram_user_id
+            WHERE u.telegram_user_id = ? AND u.id = ? AND v.id = ?
+              AND (s.active_optimization_id IS NULL OR s.active_optimization_id = u.id)
             ON CONFLICT(telegram_user_id)
             DO UPDATE SET
                 optimization_id = excluded.optimization_id,
                 variant_id = excluded.variant_id,
-                recommended_at = datetime('now')
+                recommended_at = excluded.recommended_at
             ''',
             (telegram_user_id, optimization_id, variant_id)
         )
@@ -533,10 +579,12 @@ class DatabaseDriver:
                 v.variant_name
             FROM pending_recommendation AS p
             JOIN user_optimization AS u
-                ON p.optimization_id = u.id
+                ON p.optimization_id = u.id AND p.telegram_user_id = u.telegram_user_id
             JOIN optimization_variant AS v
-                ON p.variant_id = v.id
+                ON p.variant_id = v.id AND v.optimization_id = u.id
+            LEFT JOIN user_settings AS s ON s.telegram_user_id = p.telegram_user_id
             WHERE p.telegram_user_id = ?
+              AND (s.active_optimization_id IS NULL OR s.active_optimization_id = u.id)
             ''',
             (telegram_user_id,)
         )
