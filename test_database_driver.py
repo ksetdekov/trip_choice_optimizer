@@ -81,5 +81,158 @@ class TestDatabaseDriver(unittest.TestCase):
         retrieved_name = self.db.get_optimization_name(optimization_id)
         self.assertEqual(retrieved_name, opt_name)
 
+    def test_optimization_config_defaults_and_overrides(self):
+        user_id = 1
+        optimization_id = self.db.add_optimization(
+            "Configured Optimization",
+            user_id,
+            metric_type="time",
+            objective="maximize",
+            recency_days=180,
+            rho=2.5,
+        )
+
+        config = self.db.get_optimization_config(optimization_id, user_id=user_id)
+
+        self.assertEqual(config["metric_type"], "time")
+        self.assertEqual(config["objective"], "maximize")
+        self.assertEqual(config["recency_days"], 180)
+        self.assertEqual(config["rho"], 2.5)
+
+    def test_active_optimization(self):
+        user_id = 1
+        optimization_id = self.db.add_optimization("Active Optimization", user_id)
+
+        self.db.set_active_optimization(user_id, optimization_id)
+
+        self.assertEqual(self.db.get_active_optimization_id(user_id), optimization_id)
+
+    def test_switch_only_clears_the_users_previous_recommendation(self):
+        first = self.db.add_optimization("First", 1)
+        second = self.db.add_optimization("Second", 1)
+        other = self.db.add_optimization("Other", 2)
+        option = self.db.add_variant_by_id(first, "A")
+        other_option = self.db.add_variant_by_id(other, "B")
+        self.assertTrue(self.db.set_active_optimization(1, first))
+        self.db.set_pending_recommendation(1, first, option)
+        self.db.set_pending_recommendation(2, other, other_option)
+
+        self.assertFalse(self.db.set_active_optimization(1, other))
+        self.assertEqual(self.db.get_active_optimization_id(1), first)
+        self.assertTrue(self.db.set_active_optimization(1, first))
+        self.assertEqual(self.db.get_pending_recommendation(1)["variant_id"], option)
+
+        self.assertTrue(self.db.set_active_optimization(1, second))
+        self.assertIsNone(self.db.get_pending_recommendation(1))
+        self.db.set_active_optimization(1, first)
+        self.assertIsNone(self.db.get_pending_recommendation(1))
+        self.assertEqual(self.db.get_pending_recommendation(2)["variant_id"], other_option)
+
+    def test_pending_recommendation(self):
+        user_id = 1
+        optimization_id = self.db.add_optimization("Pending Optimization", user_id)
+        variant_id = self.db.add_variant_by_id(optimization_id, "Variant A")
+
+        self.db.set_pending_recommendation(user_id, optimization_id, variant_id)
+        pending = self.db.get_pending_recommendation(user_id)
+
+        self.assertEqual(pending["optimization_id"], optimization_id)
+        self.assertEqual(pending["variant_id"], variant_id)
+        self.assertEqual(pending["optimization_name"], "Pending Optimization")
+        self.assertEqual(pending["variant_name"], "Variant A")
+
+        self.db.clear_pending_recommendation(user_id)
+        self.assertIsNone(self.db.get_pending_recommendation(user_id))
+
+    def test_ignore_invalid_and_legacy_pending_recommendations(self):
+        current = self.db.add_optimization("Current", 1)
+        previous = self.db.add_optimization("Previous", 1)
+        self.db.add_optimization("Other", 2)
+        option = self.db.add_variant_by_id(current, "A")
+        old_option = self.db.add_variant_by_id(previous, "B")
+        self.db.set_active_optimization(1, current)
+        self.db.set_pending_recommendation(1, current, option)
+        self.db.set_pending_recommendation(1, previous, old_option)
+        self.assertEqual(self.db.get_pending_recommendation(1)["variant_id"], option)
+
+        # Older databases may already contain recommendations with inconsistent IDs.
+        for decision, variant in [(previous, old_option), (current, old_option)]:
+            with self.subTest(decision=decision, variant=variant):
+                self.db.conn.execute(
+                    "UPDATE pending_recommendation SET optimization_id = ?, variant_id = ?",
+                    (decision, variant)
+                )
+                self.assertIsNone(self.db.get_pending_recommendation(1))
+        self.db.conn.execute(
+            "INSERT INTO pending_recommendation (telegram_user_id, optimization_id, variant_id) "
+            "VALUES (?, ?, ?)", (2, current, option)
+        )
+        self.assertIsNone(self.db.get_pending_recommendation(2))
+
+    def test_sample_by_ids(self):
+        user_id = 1
+        optimization_id = self.db.add_optimization("Sample Optimization", user_id)
+        variant_id = self.db.add_variant_by_id(optimization_id, "Variant A")
+
+        self.db.add_sample_by_ids(
+            optimization_id,
+            variant_id,
+            12.5,
+            change_datetime="2025-01-01 08:00:00",
+        )
+        samples = self.db.get_samples_for_optimization_id(optimization_id)
+
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(samples[0][2], variant_id)
+        self.assertEqual(samples[0][3], "Variant A")
+        self.assertEqual(samples[0][4], 12.5)
+
+    def test_log_requires_active_owned_decision_and_matching_option(self):
+        previous = self.db.add_optimization("Previous", 1)
+        current = self.db.add_optimization("Current", 1)
+        old_option = self.db.add_variant_by_id(previous, "A")
+        option = self.db.add_variant_by_id(current, "B")
+        alternative = self.db.add_variant_by_id(current, "C")
+        self.db.set_active_optimization(1, current)
+        self.db.set_pending_recommendation(1, current, option)
+
+        save = self.db.add_sample_for_active_optimization
+        self.assertFalse(save(1, previous, old_option, 42))
+        self.assertFalse(save(1, current, old_option, 42))
+        self.assertFalse(save(2, current, option, 42))
+        self.assertFalse(save(1, current, 999, 42))
+        self.assertEqual(self.db.get_samples_for_optimization_id(previous), [])
+        self.assertEqual(self.db.get_samples_for_optimization_id(current), [])
+        self.assertEqual(self.db.get_pending_recommendation(1)["variant_id"], option)
+
+        self.assertTrue(save(1, current, alternative, 12.5))
+        self.assertIsNone(self.db.get_pending_recommendation(1))
+        samples = self.db.get_samples_for_optimization_id(current)
+        self.assertEqual([row[2:5] for row in samples], [(alternative, "C", 12.5)])
+
+    def test_remove_variant_by_id_rechecks_active_decision_and_owner(self):
+        first = self.db.add_optimization("First", 1)
+        second = self.db.add_optimization("Second", 1)
+        option = self.db.add_variant_by_id(first, "A")
+        self.db.add_sample_by_ids(first, option, 12)
+        self.db.set_active_optimization(1, second)
+        self.assertFalse(self.db.remove_variant_by_id(first, option, 1))
+        self.assertFalse(self.db.remove_variant_by_id(second, option, 1))
+
+        # A stale setting alone must not confer ownership.
+        self.db.add_optimization("Other", 2)
+        self.db.conn.execute("INSERT INTO user_settings VALUES (?, ?)", (2, first))
+        self.assertFalse(self.db.remove_variant_by_id(first, option, 2))
+        self.assertFalse(self.db.add_sample_for_active_optimization(2, first, option, 73))
+        self.assertEqual(len(self.db.get_samples_for_optimization_id(first)), 1)
+
+        self.db.set_active_optimization(1, first)
+        self.db.set_pending_recommendation(1, first, option)
+        self.assertTrue(self.db.remove_variant_by_id(first, option, 1))
+        self.assertIsNone(self.db.get_variant(option))
+        self.assertIsNone(self.db.conn.execute("SELECT id FROM optimization_samples").fetchone())
+        self.assertIsNone(self.db.conn.execute("SELECT variant_id FROM pending_recommendation").fetchone())
+        self.assertFalse(self.db.remove_variant_by_id(first, option, 1))
+
 if __name__ == "__main__":
     unittest.main()

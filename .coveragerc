@@ -1,0 +1,11 @@
+[run]
+source = .
+omit =
+    test_*.py
+    .venv/*
+    venv/*
+    tripchoice_venv/*
+
+[report]
+precision = 1
+show_missing = True
