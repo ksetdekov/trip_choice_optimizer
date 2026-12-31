@@ -515,3 +515,22 @@ Telegram should receive static PNGs, not interactive Plotly charts.
 - Repeated recommendations do not double-count samples.
 - The recency window is relative to the latest logged sample, not wall-clock
   today.
+
+## Post-MVP to-do
+
+### Undo a logged result
+
+When I log a result against the wrong option, I want to remove that one entry
+and log it again under the correct option.
+
+- [ ] After a successful `/log`, show **Undo this entry** on the confirmation.
+  Keep the button tied to that entry even if another result is logged later.
+- [ ] Add **Undo last entry** to the main menu for the active decision.
+- [ ] Add **Log history** to the same menu. Show all entries for the active
+  decision, newest first, including entries outside the recommendation window.
+  Show the date, time, option and value, with **Undo** on each entry.
+- [ ] Before deleting, show the selected entry and offer **Confirm** and
+  **Cancel**. Verify the entry still belongs to the user and active decision.
+  Repeated taps must never delete another entry.
+- [ ] Keep the option and all other entries intact. Refresh the recommendation
+  and use the corrected history for future plots. Handle empty history gracefully.
